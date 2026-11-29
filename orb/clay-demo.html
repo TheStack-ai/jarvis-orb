@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Jarvis Orb: clay split demo</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0d0d12; font: 12px 'SF Mono', monospace; color: #8a8a99; }
+    #orb-canvas { width: 100%; height: 100%; display: block; }
+    #bar { position: fixed; top: 8px; left: 8px; display: flex; gap: 6px; }
+    button { font: inherit; color: #c8c8dc; background: #1a1a24; border: 1px solid #333; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="orb-canvas"></canvas>
+  <div id="bar">
+    <button id="split">team_dispatch</button>
+    <button id="merge">team_result</button>
+    <label><input type="checkbox" id="clay" checked /> clay</label>
+  </div>
+  <script type="module" src="/src/clay-demo.js"></script>
+</body>
+</html>

@@ -12,6 +12,12 @@ const vertexShader = `
   uniform float uTime;
   uniform float uDisplacement;
   uniform float uScale;
+  // Clay split (optional): up to 3 lobes that pinch a sub orb off the surface. uLobeN = 0 leaves the orb as it was.
+  uniform int uLobeN;
+  uniform vec4 uLobeA[3];  // xyz: direction (object space), w: bump height
+  uniform vec4 uLobeB[3];  // x: head centre distance, y: head radius, z: neck radius, w: head stretch
+  uniform vec2 uLobeC[3];  // x: cap angle, y: how far the bump has become head + neck (0..1)
+  uniform float uHeadNoise;
   varying vec3 vNormal;
   varying vec3 vPosition;
   varying float vDisplacement;
@@ -73,6 +79,56 @@ const vertexShader = `
     vDisplacement = noise;
 
     vec3 newPosition = position + normal * noise * uDisplacement;
+
+    // Clay split: inside a lobe's cap a cosine bump is remapped onto a head + neck (a surface of revolution).
+    for (int i = 0; i < 3; i++) {
+      if (i >= uLobeN) break;
+      vec3 d = uLobeA[i].xyz;
+      float c = clamp(dot(normal, d), -1.0, 1.0);
+      float phi = acos(c);
+      float cap = uLobeC[i].x;
+      if (phi >= cap) continue;
+      float u = phi / cap;
+      vec3 perp = normal - d * c;
+      float pl = length(perp);
+      perp = pl > 1e-5 ? perp / pl : normalize(abs(d.x) < 0.9 ? vec3(0.0, d.z, -d.y) : vec3(-d.z, 0.0, d.x));
+      vec3 lob = newPosition + normal * uLobeA[i].w * pow(0.5 + 0.5 * cos(3.14159265 * u), 1.5);
+      float kN = uLobeC[i].y;
+      float D = uLobeB[i].x;
+      float rh = uLobeB[i].y;
+      float rn = uLobeB[i].z;
+      float e = uLobeB[i].w;
+      if (kN > 0.0 && rh > 0.0) {
+        float se = sqrt(e);
+        float psin = 3.14159265 - asin(min(1.0, rn * se / rh));
+        vec3 hp;
+        vec3 hn;
+        if (u < 0.55) {
+          // head: a sphere (stretched along the neck) that carries part of the orb's own noise
+          float psi = (u / 0.55) * psin;
+          vec3 hdir = d * cos(psi) + perp * sin(psi);
+          vec3 C = d * D;
+          float hnz = snoise((C + hdir * rh) * 1.8 + uTime * 0.3) * (1.0 - smoothstep(0.7, 1.0, u / 0.55));
+          vec3 q = hdir * (rh + hnz * uHeadNoise);
+          float qa = dot(q, d);
+          q = (q - d * qa) / se + d * qa * e;
+          hp = C + q;
+          float ha = dot(hdir, d);
+          hn = normalize((hdir - d * ha) * se + d * (ha / e));
+        } else {
+          // neck: from the head's rear to the body, thinning toward the middle
+          float v = (u - 0.55) / 0.45;
+          float zA = D + rh * e * cos(psin);
+          float zB = dot(newPosition, d);
+          float rB = length(newPosition - d * zB);
+          hp = d * mix(zA, zB, v) + perp * mix(rn, rB, pow(v, 2.5));
+          hn = normalize(d * ((rB - rn) * 2.5 * pow(v, 1.5)) - perp * (zB - zA));
+        }
+        lob = mix(lob, hp, kN);
+        vNormal = normalize(mix(vNormal, hn, kN));
+      }
+      newPosition = lob;
+    }
     newPosition *= uScale;
 
     gl_Position = projectionMatrix * modelViewMatrix * vec4(newPosition, 1.0);
@@ -122,7 +178,49 @@ const fragmentShader = `
   }
 `;
 
-export function createOrb(canvas) {
+// === Clay split ===
+// With `clay: true`, team_dispatch pinches each sub orb off the surface (a bump grows, necks, snaps, and the sub orb
+// is pulled out to its place) and team_result takes them back the same way in reverse. Everything is a function of
+// the seconds since the split began, so a frame is reproducible.
+const CLAY = {
+  grow: 0.5,        // bump grows into a head (s)
+  neck: 0.2,        // the neck thins until it snaps (s)
+  fly: 0.6,         // the sub orb is pulled out to its place (s)
+  stagger: 0.35,    // between the three sub orbs (s)
+  radius: 0.14,     // sub orb radius in world units (0.2 mesh * 0.7 scale)
+  body: 0.75,       // main orb radius
+};
+const CLAY_TOTAL = 2 * CLAY.stagger + CLAY.grow + CLAY.neck + CLAY.fly;
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const smooth = (a, b, x) => { const k = clamp01((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const easeIn = (x) => { x = clamp01(x); return x * x * x; };
+const easeOut = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+const easeInOut = (x) => { x = clamp01(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+
+/** The lobe on the main orb `tau` seconds after one sub orb's birth: null before it, { snapped } after the snap. */
+function clayLobe(tau) {
+  const { grow: G, neck: N, radius: rhS, body: rb } = CLAY;
+  if (tau < 0) return null;
+  if (tau >= G + N) return { snapped: true };
+  const g = clamp01(tau / G);
+  const nn = clamp01((tau - G) / N);
+  const out = 2 * rhS * (0.45 * easeInOut(g) + 0.55 * g);   // how far the tip is out of the surface
+  const rh = rhS * (0.7 + 0.3 * g);
+  const Dsnap = rb + rhS * 2;
+  return {
+    snapped: false,
+    D: nn > 0 ? rb + rhS + (Dsnap - rb - rhS) * (0.22 * nn + 0.78 * easeIn(nn)) : rb + out - rh,
+    rh,
+    rn: rh * (0.95 - 0.8 * Math.pow(nn, 1.6)),
+    e: 1 + 0.15 * easeIn(nn),
+    bump: out,
+    blend: smooth(0.45, 1.0, g),
+    cap: 0.55 * (0.82 + 0.18 * g),
+    Dsnap,
+  };
+}
+
+export function createOrb(canvas, options = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -155,6 +253,12 @@ export function createOrb(canvas) {
     uGlowIntensity: { value: 0.3 },   // gentle
     uAlertMix: { value: 0.0 },
     uAlertColor: { value: new THREE.Color(0xCC4466) }, // Muted red
+    // Clay split (see updateClay): lobes on the surface where a sub orb is being pinched off or taken back
+    uLobeN: { value: 0 },
+    uLobeA: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+    uLobeB: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+    uLobeC: { value: [new THREE.Vector2(), new THREE.Vector2(), new THREE.Vector2()] },
+    uHeadNoise: { value: 0.0 },
   };
 
   const geometry = new THREE.SphereGeometry(0.75, 128, 128);
@@ -242,6 +346,7 @@ export function createOrb(canvas) {
   let currentAnimation = null;
   let animationTime = 0;
   const clock = new THREE.Clock();
+  const clockNow = () => (manualTime !== null ? manualTime : clock.getElapsedTime());
   const targets = {
     scale: 1.0,
     displacement: 0.08,
@@ -252,11 +357,16 @@ export function createOrb(canvas) {
 
   function lerp(a, b, t) { return a + (b - a) * t; }
 
+  // Deterministic time (optional): setTime(t) renders one frame at t seconds, at a fixed 60 fps step.
+  let manualTime = null;
+
   function animate() {
     requestAnimationFrame(animate);
+    if (manualTime !== null) return;
+    render(clock.getDelta(), clock.getElapsedTime());
+  }
 
-    const delta = clock.getDelta();
-    const elapsed = clock.getElapsedTime();
+  function render(delta, elapsed) {
     uniforms.uTime.value = elapsed;
 
     // Very slow rotation
@@ -303,7 +413,44 @@ export function createOrb(canvas) {
     }
 
     updateParticles(delta);
+    updateClay(elapsed);
     composer.render();
+  }
+
+  // Place the lobes and sub orbs for the clay split at time `elapsed` (no-op unless options.clay).
+  const clay = { t0: 0, dir: 0 };
+  const places = [[-1.0, 0.6, 0], [1.0, 0.6, 0], [0, -0.9, 0]].map((p) => new THREE.Vector3(...p));  // where team_dispatch puts them
+  const dirs = places.map((p) => p.clone().normalize());
+  const toObject = new THREE.Quaternion();
+  function updateClay(elapsed) {
+    if (!options.clay || !clay.dir) { uniforms.uLobeN.value = 0; return; }
+    const age = elapsed - clay.t0;
+    const s = clay.dir > 0 ? Math.min(age, CLAY_TOTAL) : CLAY_TOTAL - age;   // reverse plays the same split backwards
+    if (s <= 0) { clay.dir = 0; uniforms.uLobeN.value = 0; subOrbs.forEach((o) => { o.visible = false; }); return; }
+    const k = 1 / uniforms.uScale.value;
+    toObject.copy(mesh.quaternion).invert();
+    let n = 0;
+    subOrbs.forEach((o, i) => {
+      const tau = s - i * CLAY.stagger;
+      const L = clayLobe(tau);
+      o.visible = !!L && L.snapped;
+      if (L && !L.snapped) {
+        const d = dirs[i].clone().applyQuaternion(toObject);
+        uniforms.uLobeA.value[n].set(d.x, d.y, d.z, L.bump * k);
+        uniforms.uLobeB.value[n].set(L.D * k, L.rh * k, L.rn * k, L.e);
+        uniforms.uLobeC.value[n].set(L.cap, L.blend);
+        n++;
+      }
+      if (o.visible) {
+        const f = easeOut((tau - CLAY.grow - CLAY.neck) / CLAY.fly);
+        const L0 = clayLobe(CLAY.grow + CLAY.neck - 1e-4);
+        const far = places[i].length();
+        o.position.copy(dirs[i]).multiplyScalar(L0.Dsnap + (far - L0.Dsnap) * f);
+        o.material.uniforms.uScale.value = uniforms.uScale.value;
+      }
+    });
+    uniforms.uLobeN.value = n;
+    uniforms.uHeadNoise.value = uniforms.uDisplacement.value * 0.45;
   }
 
   function updateParticles(delta) {
@@ -353,6 +500,7 @@ export function createOrb(canvas) {
     targets.displacement = isConnected ? 0.08 : 0.03;
     targets.glowIntensity = isConnected ? 0.3 : 0.1;
     subOrbs.forEach(s => { s.visible = false; });
+    clay.dir = 0;
   }
 
   // Disconnected state targets
@@ -422,6 +570,11 @@ export function createOrb(canvas) {
         case 'team_dispatch':
           targets.scale = 0.7;
           animationTime = 4.0;
+          if (options.clay) {
+            clay.t0 = clockNow(); clay.dir = 1;
+            animationTime = CLAY_TOTAL + 2.0;
+            break;
+          }
           const positions = [[-1.0, 0.6, 0], [1.0, 0.6, 0], [0, -0.9, 0]];
           subOrbs.forEach((s, i) => {
             s.visible = true;
@@ -431,6 +584,17 @@ export function createOrb(canvas) {
           break;
 
         case 'team_result':
+          if (options.clay && clay.dir) {
+            // take the sub orbs back the way they came: the same split, played in reverse from where it is
+            const age = clockNow() - clay.t0;
+            clay.t0 = clockNow() - (CLAY_TOTAL - (clay.dir > 0 ? Math.min(age, CLAY_TOTAL) : CLAY_TOTAL - age));
+            clay.dir = -1;
+            targets.scale = 1.15;
+            targets.glowIntensity = 0.7;
+            targets.bloomStrength = 0.25;
+            animationTime = CLAY_TOTAL + 0.5;
+            break;
+          }
           subOrbs.forEach(s => {
             s.position.lerp(new THREE.Vector3(0, 0, 0), 0.1);
             setTimeout(() => { s.visible = false; }, 1000);
@@ -474,6 +638,11 @@ export function createOrb(canvas) {
           resetToIdle();
           break;
       }
+    },
+    // Render one frame at t seconds (deterministic: fixed 1/60 step, no clock). Call with increasing t.
+    setTime(t) {
+      manualTime = t;
+      render(1 / 60, t);
     },
     resize(w, h) {
       renderer.setSize(w, h);
