@@ -6,7 +6,8 @@ import { LogPanel } from './log.js';
 // Initialize
 const canvas = document.getElementById('orb-canvas');
 const logPanel = new LogPanel(document.getElementById('log-panel'));
-const orb = createOrb(canvas);
+// ?clay turns on the clay split for team_dispatch / team_result (see orb.js)
+const orb = createOrb(canvas, { clay: new URLSearchParams(location.search).has('clay') });
 const bridge = new EventBridge(orb, logPanel);
 
 // Window drag — manual implementation for decoration-less window
